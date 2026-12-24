@@ -6,9 +6,14 @@ namespace Shawesome\Contextual404Pages\Error;
 
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\RequestHandlerInterface;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Context\LanguageAspectFactory;
 use TYPO3\CMS\Core\Controller\ErrorPageController;
+use TYPO3\CMS\Core\Database\Connection;
+use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Database\Query\Restriction\DeletedRestriction;
+use TYPO3\CMS\Core\Database\Query\Restriction\WorkspaceRestriction;
 use TYPO3\CMS\Core\Domain\Access\RecordAccessVoter;
 use TYPO3\CMS\Core\Domain\Repository\PageRepository;
 use TYPO3\CMS\Core\Error\PageErrorHandler\PageContentErrorHandler;
@@ -24,6 +29,7 @@ use TYPO3\CMS\Core\Site\Entity\SiteLanguage;
 use TYPO3\CMS\Core\Site\SiteFinder;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Core\Utility\RootlineUtility;
+use TYPO3\CMS\Frontend\Middleware\ContentSecurityPolicyHeaders;
 
 /**
  * Shows the error page of the branch of the page tree the requested URL belongs to.
@@ -60,7 +66,7 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
             : 0;
 
         if ($errorPageId === 0) {
-            return $this->createDefaultResponse($message);
+            return $this->createDefaultResponse($request, $message);
         }
 
         // The core renders the page, including language, CSP headers and loop protection.
@@ -83,8 +89,8 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
             ?: $this->getErrorPagesOfBranch($pageId, '', $site, $context)
             ?: $this->getErrorPagesOfBranch($site->getRootPageId(), '', $site, $context);
         foreach ($errorPageIds as $errorPageId) {
-            $errorPageId = $this->resolveErrorPage($errorPageId, $context);
-            if ($errorPageId > 0 && $this->isUsableInItsSite($errorPageId, $site, $language)) {
+            $errorPageId = $this->resolveErrorPage($errorPageId, $site, $language, $context);
+            if ($errorPageId > 0 && $this->getSiteOfPage($errorPageId) !== null) {
                 return $errorPageId;
             }
         }
@@ -98,6 +104,9 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
      */
     private function getErrorPagesOfBranch(int $pageId, string $mountPoint, Site $site, Context $context): array
     {
+        if ($mountPoint === '' && $this->getSiteOfPage($pageId)?->getIdentifier() !== $site->getIdentifier()) {
+            return [];
+        }
         $errorPageIds = [];
         foreach ($this->getRootLine($pageId, $mountPoint, $context) as $page) {
             if (isset($page['_MOUNT_PAGE'])) {
@@ -115,7 +124,8 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     }
 
     /**
-     * Returns the pages from the given one up to the root of the page tree, or nothing if one of them is missing.
+     * Returns the pages from the given one up to the root of the page tree, or nothing if one of them is missing
+     * or the mount point does not fit.
      *
      * @return array<int, array<string, mixed>>
      */
@@ -123,7 +133,8 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     {
         try {
             return GeneralUtility::makeInstance(RootlineUtility::class, $pageId, $mountPoint, $context)->get();
-        } catch (RootLineException) {
+        } catch (RootLineException|\InvalidArgumentException) {
+            // The core cannot cache the pages of a mount point parameter that is too long.
             return [];
         }
     }
@@ -166,8 +177,9 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
         }
 
         $path = $routing instanceof SiteRouteResult ? $routing->getTail() : $request->getUri()->getPath();
+        $path = '/' . trim($path, '/');
         $candidates = GeneralUtility::makeInstance(PageSlugCandidateProvider::class, $context, $site, null)
-            ->getCandidatesForPath('/' . trim($path, '/'), $language);
+            ->getCandidatesForPath($path, $language);
 
         $closest = null;
         foreach ($candidates as $candidate) {
@@ -176,9 +188,55 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
                 $closest = $candidate;
             }
         }
+        $folderId = $this->findClosestFolder($path, $closest === null ? 0 : strlen(rtrim($closest['slug'], '/')), $site, $language, $context);
+        if ($folderId > 0) {
+            return [$folderId, ''];
+        }
         return $closest === null
             ? [$site->getRootPageId(), '']
             : [(int)($closest['l10n_parent'] ?: $closest['uid']), (string)($closest['MPvar'] ?? '')];
+    }
+
+    /**
+     * Returns the folder or menu separator with the longest slug the URL starts with, or 0 if a page is closer.
+     *
+     * TYPO3 14 does not return them as candidates, TYPO3 13 does.
+     */
+    private function findClosestFolder(string $path, int $lengthOfClosestSlug, Site $site, SiteLanguage $language, Context $context): int
+    {
+        $slugs = [];
+        for ($slug = $path; strlen($slug) > max($lengthOfClosestSlug, 1); $slug = substr($slug, 0, (int)strrpos($slug, '/'))) {
+            array_push($slugs, $slug, $slug . '/');
+        }
+        if ($slugs === []) {
+            return 0;
+        }
+        $languageIds = [$language->getLanguageId(), ...$language->getFallbackLanguageIds()];
+        $queryBuilder = GeneralUtility::makeInstance(ConnectionPool::class)->getQueryBuilderForTable('pages');
+        $queryBuilder->getRestrictions()
+            ->removeAll()
+            ->add(GeneralUtility::makeInstance(DeletedRestriction::class))
+            ->add(GeneralUtility::makeInstance(WorkspaceRestriction::class, (int)$context->getPropertyFromAspect('workspace', 'id'), true));
+        $folders = $queryBuilder
+            ->select('uid', 'l10n_parent', 't3ver_oid', 'sys_language_uid', 'slug')
+            ->from('pages')
+            ->where(
+                $queryBuilder->expr()->in('slug', $queryBuilder->createNamedParameter($slugs, Connection::PARAM_STR_ARRAY)),
+                $queryBuilder->expr()->in('sys_language_uid', $queryBuilder->createNamedParameter($languageIds, Connection::PARAM_INT_ARRAY)),
+                $queryBuilder->expr()->in('doktype', $queryBuilder->createNamedParameter([PageRepository::DOKTYPE_SPACER, PageRepository::DOKTYPE_SYSFOLDER], Connection::PARAM_INT_ARRAY))
+            )
+            ->executeQuery()
+            ->fetchAllAssociative();
+        $languageOrder = array_flip($languageIds);
+        usort($folders, static fn(array $a, array $b): int => [strlen(rtrim($b['slug'], '/')), $languageOrder[$a['sys_language_uid']], $b['t3ver_oid']]
+            <=> [strlen(rtrim($a['slug'], '/')), $languageOrder[$b['sys_language_uid']], $a['t3ver_oid']]);
+        foreach ($folders as $folder) {
+            $folderId = (int)($folder['l10n_parent'] ?: $folder['t3ver_oid'] ?: $folder['uid']);
+            if ($this->getSiteOfPage($folderId)?->getIdentifier() === $site->getIdentifier()) {
+                return $folderId;
+            }
+        }
+        return 0;
     }
 
     /**
@@ -186,9 +244,9 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
      *
      * TYPO3 13 does not follow the redirect of a shortcut, but answers with the status 500.
      */
-    private function resolveErrorPage(int $pageId, Context $context): int
+    private function resolveErrorPage(int $pageId, Site $currentSite, SiteLanguage $language, Context $context): int
     {
-        if ($pageId <= 0 || !$this->isUsable($pageId, $context)) {
+        if ($pageId <= 0 || !$this->isUsableInBothSites($pageId, $currentSite, $language, $context)) {
             return 0;
         }
         $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
@@ -202,7 +260,7 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
             // Still a shortcut: TYPO3 13 does not resolve random subpages here.
             return (int)$page['doktype'] === PageRepository::DOKTYPE_SHORTCUT ? 0 : $pageId;
         }
-        return $this->isUsable((int)$page['uid'], $context) ? (int)$page['uid'] : 0;
+        return $this->isUsableInBothSites((int)$page['uid'], $currentSite, $language, $context) ? (int)$page['uid'] : 0;
     }
 
     /**
@@ -222,30 +280,52 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
         // The mount point shows the mounted page instead of itself.
         if ($pageType === PageRepository::DOKTYPE_MOUNTPOINT && $page['mount_pid_ol']) {
             $page = $pageRepository->getPage((int)$page['mount_pid']);
-            if ($page === [] || !$pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'))) {
-                return false;
-            }
-        }
-        // The page shows the content of another page.
-        $contentPageId = (int)($page['content_from_pid'] ?? 0);
-        if ($contentPageId > 0) {
-            $contentPageType = (int)($pageRepository->getPage($contentPageId)['doktype'] ?? PageRepository::DOKTYPE_SYSFOLDER);
             if (
-                in_array($contentPageType, [PageRepository::DOKTYPE_SPACER, PageRepository::DOKTYPE_SYSFOLDER], true)
-                || !$this->isRootLineAccessible($contentPageId, $context)
+                $page === []
+                || !$pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'))
+                || in_array((int)$page['doktype'], [...self::UNSUITABLE_PAGE_TYPES, PageRepository::DOKTYPE_SHORTCUT, PageRepository::DOKTYPE_MOUNTPOINT], true)
+                || !$this->isRootLineAccessible((int)$page['uid'], $context, $page['uid'] . '-' . $pageId)
             ) {
                 return false;
             }
+        }
+        // The page shows the content of another page. The core ignores the setting in a shortcut.
+        $contentPageId = $pageType === PageRepository::DOKTYPE_SHORTCUT ? 0 : (int)($page['content_from_pid'] ?? 0);
+        if ($contentPageId > 0 && !$this->isContentAccessible($contentPageId, $context)) {
+            return false;
         }
         return $this->isRootLineAccessible($pageId, $context);
     }
 
     /**
+     * Whether another page can show the content of this one.
+     */
+    private function isContentAccessible(int $pageId, Context $context): bool
+    {
+        $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
+        $page = $pageRepository->getPage($pageId);
+        if (in_array((int)($page['doktype'] ?? PageRepository::DOKTYPE_SYSFOLDER), [PageRepository::DOKTYPE_SPACER, PageRepository::DOKTYPE_SYSFOLDER], true)) {
+            return false;
+        }
+        try {
+            $page = $pageRepository->resolveShortcutPage($page);
+        } catch (\Exception) {
+            return false;
+        }
+        $mountPoint = '';
+        if ((int)$page['doktype'] === PageRepository::DOKTYPE_MOUNTPOINT && $page['mount_pid_ol']) {
+            $mountPoint = $page['mount_pid'] . '-' . $page['uid'];
+            $page = $pageRepository->getPage((int)$page['mount_pid']);
+        }
+        return $page !== [] && $this->isRootLineAccessible((int)$page['uid'], $context, $mountPoint);
+    }
+
+    /**
      * Whether no page above restricts the access to its subpages.
      */
-    private function isRootLineAccessible(int $pageId, Context $context): bool
+    private function isRootLineAccessible(int $pageId, Context $context, string $mountPoint = ''): bool
     {
-        $rootLine = $this->getRootLine($pageId, '', $context);
+        $rootLine = $this->getRootLine($pageId, $mountPoint, $context);
         $accessVoter = GeneralUtility::makeInstance(RecordAccessVoter::class);
         foreach ($rootLine as $page) {
             if (
@@ -259,23 +339,47 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     }
 
     /**
-     * Whether the site of the error page exists and can show it. Another site can have other languages and fallbacks.
+     * Whether the current site and the one of the error page can show it. They can have other languages and fallbacks.
+     *
+     * The core caches pages by language, but not by its fallbacks, so the site of the error page comes first.
      */
-    private function isUsableInItsSite(int $pageId, Site $currentSite, SiteLanguage $language): bool
+    private function isUsableInBothSites(int $pageId, Site $currentSite, SiteLanguage $language, Context $context): bool
     {
-        try {
-            $site = GeneralUtility::makeInstance(SiteFinder::class)->getSiteByPageId($pageId);
-        } catch (SiteNotFoundException) {
+        $site = $this->getSiteOfPage($pageId);
+        if (
+            $site !== null
+            && $site->getIdentifier() !== $currentSite->getIdentifier()
+            && !$this->isUsable($pageId, $this->createContext($this->getAvailableLanguage($site, $language)))
+        ) {
             return false;
         }
-        return $site->getIdentifier() === $currentSite->getIdentifier()
-            || $this->isUsable($pageId, $this->createContext($this->getAvailableLanguage($site, $language)));
+        return $this->isUsable($pageId, $context);
     }
 
-    private function createDefaultResponse(string $message): ResponseInterface
+    private function getSiteOfPage(int $pageId): ?Site
+    {
+        try {
+            return GeneralUtility::makeInstance(SiteFinder::class)->getSiteByPageId($pageId);
+        } catch (SiteNotFoundException) {
+            return null;
+        }
+    }
+
+    private function createDefaultResponse(ServerRequestInterface $request, string $message): ResponseInterface
     {
         $content = GeneralUtility::makeInstance(ErrorPageController::class)
             ->errorAction('Page Not Found', $message, 0, $this->statusCode);
-        return new HtmlResponse($content, $this->statusCode);
+        // Errors of the routing do not reach the middleware that adds the CSP headers.
+        return GeneralUtility::makeInstance(ContentSecurityPolicyHeaders::class)->process(
+            $request,
+            new class (new HtmlResponse($content, $this->statusCode)) implements RequestHandlerInterface {
+                public function __construct(private readonly ResponseInterface $response) {}
+
+                public function handle(ServerRequestInterface $request): ResponseInterface
+                {
+                    return $this->response;
+                }
+            }
+        );
     }
 }

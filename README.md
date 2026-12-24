@@ -35,7 +35,7 @@ Editors without admin rights see the field once their user group has access to i
 
 ## How the page is chosen
 
-The closest existing page of the URL is the starting point: `/shop/missing` belongs to `/shop`. From there up to the site root, the first page with a usable 404 page applies. Without any, the error page of TYPO3 is shown.
+The closest existing page of the URL is the starting point: `/shop/missing` belongs to `/shop`. Folders and menu separators in the URL count as well. From there up to the site root, the first page with a usable 404 page applies. Without any, the error page of TYPO3 is shown.
 
 A 404 page is skipped if it
 
@@ -43,7 +43,7 @@ A 404 page is skipped if it
 - is not accessible to the visitor, also because of a protected page above it,
 - is not available in the requested language or its fallbacks,
 - is not part of a site,
-- has no content of its own: links, folders, menu separators, backend user sections, and shortcuts without a usable target,
+- has no content of its own: links, folders, menu separators, backend user sections, shortcuts without a usable target, and mount points that show such a page, a shortcut or another mount point instead of themselves,
 - shows the content of another page that is not accessible.
 
 If the 404 page is a shortcut, its target is shown.
@@ -55,6 +55,8 @@ If the 404 page is a shortcut, its target is shown.
 ## Known limitations
 
 - Preview links of workspaces: if a missing URL is opened directly with the parameter `ADMCMD_prev` and its 404 page exists only in the workspace, TYPO3 13 answers with the status 500 and TYPO3 14 with its own error page. It works once the preview is open.
+- Preview with a simulated user group: if a plugin on the previewed page reports a missing record and the 404 page is only accessible to that group, TYPO3 13 may answer with the status 500.
+- Folders and menu separators inside a mounted page tree are not taken into account in TYPO3 14. The 404 page of the closest page above applies.
 - A mount point that points to another mount point leads to the status 500 in TYPO3 itself.
 
 ## Extensions with their own error handling
