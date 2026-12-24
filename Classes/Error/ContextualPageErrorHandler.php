@@ -9,6 +9,7 @@ use Psr\Http\Message\ServerRequestInterface;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Context\LanguageAspectFactory;
 use TYPO3\CMS\Core\Controller\ErrorPageController;
+use TYPO3\CMS\Core\Domain\Access\RecordAccessVoter;
 use TYPO3\CMS\Core\Domain\Repository\PageRepository;
 use TYPO3\CMS\Core\Error\PageErrorHandler\PageContentErrorHandler;
 use TYPO3\CMS\Core\Error\PageErrorHandler\PageErrorHandlerInterface;
@@ -65,8 +66,8 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
         $context = clone GeneralUtility::makeInstance(Context::class);
         $context->setAspect('language', LanguageAspectFactory::createFromSiteLanguage($language));
 
-        $pageId = $this->findClosestPage($request, $site, $language, $context);
-        foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, '', $context)->get() as $page) {
+        [$pageId, $mountPoint] = $this->findClosestPage($request, $site, $language, $context);
+        foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, $mountPoint, $context)->get() as $page) {
             $errorPageId = (int)($page[self::FIELD] ?? 0);
             if ($errorPageId > 0 && $this->isUsable($errorPageId, $context)) {
                 return $errorPageId;
@@ -80,14 +81,17 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     }
 
     /**
-     * Returns the page of the request, or the one with the longest slug the URL starts with.
+     * Returns the page of the request, or the one with the longest slug the URL starts with,
+     * and the mount point it is shown in.
+     *
+     * @return array{int, string}
      */
-    private function findClosestPage(ServerRequestInterface $request, Site $site, SiteLanguage $language, Context $context): int
+    private function findClosestPage(ServerRequestInterface $request, Site $site, SiteLanguage $language, Context $context): array
     {
         $routing = $request->getAttribute('routing');
         // The page exists, but cannot be shown, or a plugin on it did not find its record.
         if ($routing instanceof PageArguments && $routing->getPageId() > 0) {
-            return $routing->getPageId();
+            return [$routing->getPageId(), (string)($routing->getRouteArguments()['MP'] ?? '')];
         }
 
         $path = $routing instanceof SiteRouteResult ? $routing->getTail() : $request->getUri()->getPath();
@@ -101,7 +105,9 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
                 $closest = $candidate;
             }
         }
-        return $closest === null ? $site->getRootPageId() : (int)($closest['l10n_parent'] ?: $closest['uid']);
+        return $closest === null
+            ? [$site->getRootPageId(), '']
+            : [(int)($closest['l10n_parent'] ?: $closest['uid']), (string)($closest['MPvar'] ?? '')];
     }
 
     /**
@@ -111,7 +117,17 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     {
         $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
         $page = $pageRepository->getPage($pageId);
-        return $page !== [] && $pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'));
+        if ($page === [] || !$pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'))) {
+            return false;
+        }
+        // A page above can extend its access restrictions to its subpages.
+        $accessVoter = GeneralUtility::makeInstance(RecordAccessVoter::class);
+        foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, '', $context)->get() as $parent) {
+            if (!$accessVoter->accessGrantedForPageInRootLine($parent, $context)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private function createDefaultResponse(string $message): ResponseInterface
