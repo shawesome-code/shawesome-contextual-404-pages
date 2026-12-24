@@ -13,12 +13,15 @@ use TYPO3\CMS\Core\Domain\Access\RecordAccessVoter;
 use TYPO3\CMS\Core\Domain\Repository\PageRepository;
 use TYPO3\CMS\Core\Error\PageErrorHandler\PageContentErrorHandler;
 use TYPO3\CMS\Core\Error\PageErrorHandler\PageErrorHandlerInterface;
+use TYPO3\CMS\Core\Exception\Page\RootLineException;
+use TYPO3\CMS\Core\Exception\SiteNotFoundException;
 use TYPO3\CMS\Core\Http\HtmlResponse;
 use TYPO3\CMS\Core\Routing\PageArguments;
 use TYPO3\CMS\Core\Routing\PageSlugCandidateProvider;
 use TYPO3\CMS\Core\Routing\SiteRouteResult;
 use TYPO3\CMS\Core\Site\Entity\Site;
 use TYPO3\CMS\Core\Site\Entity\SiteLanguage;
+use TYPO3\CMS\Core\Site\SiteFinder;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Core\Utility\RootlineUtility;
 
@@ -42,10 +45,7 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
         PageRepository::DOKTYPE_SYSFOLDER,
     ];
 
-    /**
-     * @param array<string, mixed> $configuration
-     */
-    public function __construct(private readonly int $statusCode, array $configuration) {}
+    public function __construct(private readonly int $statusCode) {}
 
     /**
      * @param array<string, mixed> $reasons
@@ -53,7 +53,11 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     public function handlePageError(ServerRequestInterface $request, string $message, array $reasons = []): ResponseInterface
     {
         $site = $request->getAttribute('site');
-        $errorPageId = $site instanceof Site ? $this->findErrorPage($request, $site) : 0;
+        // The core sets the attribute in the request of an error page. If that one fails as well,
+        // another error page must not be looked up, as they could request each other endlessly.
+        $errorPageId = $site instanceof Site && $request->getAttribute('originalRequest') === null
+            ? $this->findErrorPage($request, $site)
+            : 0;
 
         if ($errorPageId === 0) {
             return $this->createDefaultResponse($message);
@@ -70,24 +74,79 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     private function findErrorPage(ServerRequestInterface $request, Site $site): int
     {
         $language = $request->getAttribute('language');
-        if (!$language instanceof SiteLanguage) {
-            $language = $site->getDefaultLanguage();
-        }
-        $context = clone GeneralUtility::makeInstance(Context::class);
-        $context->setAspect('language', LanguageAspectFactory::createFromSiteLanguage($language));
+        $language = $this->getAvailableLanguage($site, $language instanceof SiteLanguage ? $language : $site->getDefaultLanguage());
+        $context = $this->createContext($language);
 
         [$pageId, $mountPoint] = $this->findClosestPage($request, $site, $language, $context);
-        foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, $mountPoint, $context)->get() as $page) {
-            $errorPageId = $this->resolveErrorPage((int)($page[self::FIELD] ?? 0), $context);
-            if ($errorPageId > 0) {
+        // The mount point can be a parameter of the URL that does not fit, and the page can be one of another site.
+        $errorPageIds = $this->getErrorPagesOfBranch($pageId, $mountPoint, $site, $context)
+            ?: $this->getErrorPagesOfBranch($pageId, '', $site, $context)
+            ?: $this->getErrorPagesOfBranch($site->getRootPageId(), '', $site, $context);
+        foreach ($errorPageIds as $errorPageId) {
+            $errorPageId = $this->resolveErrorPage($errorPageId, $context);
+            if ($errorPageId > 0 && $this->isUsableInItsSite($errorPageId, $site, $language)) {
                 return $errorPageId;
-            }
-            // Do not inherit from a site this one is nested in.
-            if ((int)$page['uid'] === $site->getRootPageId()) {
-                break;
             }
         }
         return 0;
+    }
+
+    /**
+     * Returns the values of the field from the page up to the site root, or nothing if the page is not part of the site.
+     *
+     * @return list<int>
+     */
+    private function getErrorPagesOfBranch(int $pageId, string $mountPoint, Site $site, Context $context): array
+    {
+        $errorPageIds = [];
+        foreach ($this->getRootLine($pageId, $mountPoint, $context) as $page) {
+            if (isset($page['_MOUNT_PAGE'])) {
+                // The mounted page replaces the mount point here, but the setting of the mount point comes first.
+                $mountPage = GeneralUtility::makeInstance(PageRepository::class, $context)->getPage_noCheck((int)$page['_MOUNT_PAGE']['uid']);
+                $errorPageIds[] = (int)($mountPage[self::FIELD] ?? 0);
+            }
+            $errorPageIds[] = (int)($page[self::FIELD] ?? 0);
+            // Do not inherit from a site this one is nested in.
+            if ((int)($page['_MOUNT_PAGE']['uid'] ?? $page['uid']) === $site->getRootPageId()) {
+                return $errorPageIds;
+            }
+        }
+        return [];
+    }
+
+    /**
+     * Returns the pages from the given one up to the root of the page tree, or nothing if one of them is missing.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function getRootLine(int $pageId, string $mountPoint, Context $context): array
+    {
+        try {
+            return GeneralUtility::makeInstance(RootlineUtility::class, $pageId, $mountPoint, $context)->get();
+        } catch (RootLineException) {
+            return [];
+        }
+    }
+
+    private function createContext(SiteLanguage $language): Context
+    {
+        $context = clone GeneralUtility::makeInstance(Context::class);
+        $context->setAspect('language', LanguageAspectFactory::createFromSiteLanguage($language));
+        return $context;
+    }
+
+    /**
+     * Returns the language the core renders an error page of the site in.
+     */
+    private function getAvailableLanguage(Site $site, SiteLanguage $language): SiteLanguage
+    {
+        $available = $language->isEnabled() ? $site->getAllLanguages()[$language->getLanguageId()] ?? null : null;
+        $available ??= $site->getDefaultLanguage();
+        if ($available->isEnabled()) {
+            return $available;
+        }
+        $enabledLanguages = $site->getLanguages();
+        return reset($enabledLanguages) ?: $available;
     }
 
     /**
@@ -101,7 +160,9 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
         $routing = $request->getAttribute('routing');
         // The page exists, but cannot be shown, or a plugin on it did not find its record.
         if ($routing instanceof PageArguments && $routing->getPageId() > 0) {
-            return [$routing->getPageId(), (string)($routing->getRouteArguments()['MP'] ?? '')];
+            $mountPoint = $routing->getArguments()['MP'] ?? '';
+            $isValid = is_string($mountPoint) && preg_match('/^\d+-\d+(,\d+-\d+)*$/D', $mountPoint) === 1;
+            return [$routing->getPageId(), $isValid ? $mountPoint : ''];
         }
 
         $path = $routing instanceof SiteRouteResult ? $routing->getTail() : $request->getUri()->getPath();
@@ -159,21 +220,56 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
             return false;
         }
         // The mount point shows the mounted page instead of itself.
-        if (
-            $pageType === PageRepository::DOKTYPE_MOUNTPOINT
-            && $page['mount_pid_ol']
-            && $pageRepository->getPage((int)$page['mount_pid']) === []
-        ) {
-            return false;
-        }
-        // A page above can extend its access restrictions to its subpages.
-        $accessVoter = GeneralUtility::makeInstance(RecordAccessVoter::class);
-        foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, '', $context)->get() as $parent) {
-            if (!$accessVoter->accessGrantedForPageInRootLine($parent, $context)) {
+        if ($pageType === PageRepository::DOKTYPE_MOUNTPOINT && $page['mount_pid_ol']) {
+            $page = $pageRepository->getPage((int)$page['mount_pid']);
+            if ($page === [] || !$pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'))) {
                 return false;
             }
         }
-        return true;
+        // The page shows the content of another page.
+        $contentPageId = (int)($page['content_from_pid'] ?? 0);
+        if ($contentPageId > 0) {
+            $contentPageType = (int)($pageRepository->getPage($contentPageId)['doktype'] ?? PageRepository::DOKTYPE_SYSFOLDER);
+            if (
+                in_array($contentPageType, [PageRepository::DOKTYPE_SPACER, PageRepository::DOKTYPE_SYSFOLDER], true)
+                || !$this->isRootLineAccessible($contentPageId, $context)
+            ) {
+                return false;
+            }
+        }
+        return $this->isRootLineAccessible($pageId, $context);
+    }
+
+    /**
+     * Whether no page above restricts the access to its subpages.
+     */
+    private function isRootLineAccessible(int $pageId, Context $context): bool
+    {
+        $rootLine = $this->getRootLine($pageId, '', $context);
+        $accessVoter = GeneralUtility::makeInstance(RecordAccessVoter::class);
+        foreach ($rootLine as $page) {
+            if (
+                (int)$page['doktype'] === PageRepository::DOKTYPE_BE_USER_SECTION
+                || !$accessVoter->accessGrantedForPageInRootLine($page, $context)
+            ) {
+                return false;
+            }
+        }
+        return $rootLine !== [];
+    }
+
+    /**
+     * Whether the site of the error page exists and can show it. Another site can have other languages and fallbacks.
+     */
+    private function isUsableInItsSite(int $pageId, Site $currentSite, SiteLanguage $language): bool
+    {
+        try {
+            $site = GeneralUtility::makeInstance(SiteFinder::class)->getSiteByPageId($pageId);
+        } catch (SiteNotFoundException) {
+            return false;
+        }
+        return $site->getIdentifier() === $currentSite->getIdentifier()
+            || $this->isUsable($pageId, $this->createContext($this->getAvailableLanguage($site, $language)));
     }
 
     private function createDefaultResponse(string $message): ResponseInterface

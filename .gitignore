@@ -16,3 +16,7 @@ Thumbs.db
 
 # Playwright MCP output
 /.playwright-mcp/
+
+# Checks and tests
+/.php-cs-fixer.cache
+/.phpunit.cache/

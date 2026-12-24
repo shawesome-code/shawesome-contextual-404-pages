@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        typo3: ['^13.4', '^14.3']
+        php: ['8.2', '8.5']
+    name: TYPO3 ${{ matrix.typo3 }}, PHP ${{ matrix.php }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: intl, pdo_sqlite
+          coverage: none
+      - name: Install dependencies
+        run: composer require --no-interaction --no-progress "typo3/cms-core:${{ matrix.typo3 }}" "typo3/cms-frontend:${{ matrix.typo3 }}"
+      - name: Coding standard
+        run: composer check:style
+      - name: Static analysis
+        run: composer check:types
+      - name: Functional tests
+        run: composer test
+        env:
+          typo3DatabaseDriver: pdo_sqlite

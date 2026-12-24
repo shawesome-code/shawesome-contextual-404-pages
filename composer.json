@@ -2,6 +2,8 @@
 	"name": "shawesome/contextual-404-pages",
 	"description": "Shows a different 404 page depending on the branch of the page tree the requested URL belongs to.",
 	"type": "typo3-cms-extension",
+	"keywords": ["TYPO3", "extension", "404", "error page", "error handling", "page tree"],
+	"homepage": "https://github.com/shawesome-code/shawesome-contextual-404-pages",
 	"license": "GPL-2.0-or-later",
 	"authors": [
 		{
@@ -9,19 +11,49 @@
 			"homepage": "https://shawesome.de/"
 		}
 	],
+	"support": {
+		"issues": "https://github.com/shawesome-code/shawesome-contextual-404-pages/issues",
+		"source": "https://github.com/shawesome-code/shawesome-contextual-404-pages"
+	},
 	"require": {
 		"php": "^8.2",
 		"typo3/cms-core": "^13.4 || ^14.3",
 		"typo3/cms-frontend": "^13.4 || ^14.3"
+	},
+	"require-dev": {
+		"phpstan/phpstan": "^2.3",
+		"typo3/cms-workspaces": "^13.4 || ^14.3",
+		"typo3/coding-standards": "^0.9",
+		"typo3/testing-framework": "^9.7"
 	},
 	"autoload": {
 		"psr-4": {
 			"Shawesome\\Contextual404Pages\\": "Classes/"
 		}
 	},
+	"autoload-dev": {
+		"psr-4": {
+			"Shawesome\\Contextual404Pages\\Tests\\": "Tests/"
+		}
+	},
+	"config": {
+		"allow-plugins": {
+			"typo3/class-alias-loader": true,
+			"typo3/cms-composer-installers": true
+		}
+	},
+	"scripts": {
+		"check:style": "php-cs-fixer check --diff",
+		"check:types": "phpstan analyse",
+		"test": "phpunit -c Build/phpunit/FunctionalTests.xml"
+	},
 	"extra": {
 		"typo3/cms": {
-			"extension-key": "shawesome_contextual_404_pages"
+			"extension-key": "shawesome_contextual_404_pages",
+			"version": "1.0.0",
+			"Package": {
+				"providesPackages": {}
+			}
 		}
 	}
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+	<file source-language="en" target-language="de" datatype="plaintext" original="messages" product-name="shawesome_contextual_404_pages">
+		<header/>
+		<body>
+			<trans-unit id="pages.error_page">
+				<source>404 page for this branch</source>
+				<target>404-Seite für diesen Zweig</target>
+			</trans-unit>
+			<trans-unit id="pages.error_page.description">
+				<source>Shown for missing URLs below this page. Applies to all subpages that have no 404 page of their own.</source>
+				<target>Wird bei fehlenden URLs unterhalb dieser Seite angezeigt. Gilt für alle Unterseiten ohne eigene 404-Seite.</target>
+			</trans-unit>
+		</body>
+	</file>
+</xliff>
