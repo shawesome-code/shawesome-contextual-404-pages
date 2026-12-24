@@ -33,6 +33,16 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     public const FIELD = 'tx_shawesomecontextual404pages_page';
 
     /**
+     * Page types that have no content of their own. Those of other extensions are allowed.
+     */
+    private const UNSUITABLE_PAGE_TYPES = [
+        PageRepository::DOKTYPE_LINK,
+        PageRepository::DOKTYPE_BE_USER_SECTION,
+        PageRepository::DOKTYPE_SPACER,
+        PageRepository::DOKTYPE_SYSFOLDER,
+    ];
+
+    /**
      * @param array<string, mixed> $configuration
      */
     public function __construct(private readonly int $statusCode, array $configuration) {}
@@ -135,13 +145,25 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
     }
 
     /**
-     * Whether visitors can see the error page in the language of the request.
+     * Whether the error page has content that visitors can see in the language of the request.
      */
     private function isUsable(int $pageId, Context $context): bool
     {
         $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
         $page = $pageRepository->getPage($pageId);
         if ($page === [] || !$pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'))) {
+            return false;
+        }
+        $pageType = (int)$page['doktype'];
+        if (in_array($pageType, self::UNSUITABLE_PAGE_TYPES, true)) {
+            return false;
+        }
+        // The mount point shows the mounted page instead of itself.
+        if (
+            $pageType === PageRepository::DOKTYPE_MOUNTPOINT
+            && $page['mount_pid_ol']
+            && $pageRepository->getPage((int)$page['mount_pid']) === []
+        ) {
             return false;
         }
         // A page above can extend its access restrictions to its subpages.
