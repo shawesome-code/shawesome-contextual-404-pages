@@ -1,0 +1,123 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Shawesome\Contextual404Pages\Error;
+
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use TYPO3\CMS\Core\Context\Context;
+use TYPO3\CMS\Core\Context\LanguageAspectFactory;
+use TYPO3\CMS\Core\Controller\ErrorPageController;
+use TYPO3\CMS\Core\Domain\Repository\PageRepository;
+use TYPO3\CMS\Core\Error\PageErrorHandler\PageContentErrorHandler;
+use TYPO3\CMS\Core\Error\PageErrorHandler\PageErrorHandlerInterface;
+use TYPO3\CMS\Core\Http\HtmlResponse;
+use TYPO3\CMS\Core\Routing\PageArguments;
+use TYPO3\CMS\Core\Routing\PageSlugCandidateProvider;
+use TYPO3\CMS\Core\Routing\SiteRouteResult;
+use TYPO3\CMS\Core\Site\Entity\Site;
+use TYPO3\CMS\Core\Site\Entity\SiteLanguage;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
+use TYPO3\CMS\Core\Utility\RootlineUtility;
+
+/**
+ * Shows the error page of the branch of the page tree the requested URL belongs to.
+ *
+ * The closest existing page of the URL is the starting point. From there, the first page
+ * up to the site root with a usable error page wins, so the site root holds the default.
+ */
+final class ContextualPageErrorHandler implements PageErrorHandlerInterface
+{
+    public const FIELD = 'tx_shawesomecontextual404pages_page';
+
+    /**
+     * @param array<string, mixed> $configuration
+     */
+    public function __construct(private readonly int $statusCode, array $configuration) {}
+
+    /**
+     * @param array<string, mixed> $reasons
+     */
+    public function handlePageError(ServerRequestInterface $request, string $message, array $reasons = []): ResponseInterface
+    {
+        $site = $request->getAttribute('site');
+        $errorPageId = $site instanceof Site ? $this->findErrorPage($request, $site) : 0;
+
+        if ($errorPageId === 0) {
+            return $this->createDefaultResponse($message);
+        }
+
+        // The core renders the page, including language, CSP headers and loop protection.
+        return GeneralUtility::makeInstance(
+            PageContentErrorHandler::class,
+            $this->statusCode,
+            ['errorContentSource' => 't3://page?uid=' . $errorPageId]
+        )->handlePageError($request, $message, $reasons);
+    }
+
+    private function findErrorPage(ServerRequestInterface $request, Site $site): int
+    {
+        $language = $request->getAttribute('language');
+        if (!$language instanceof SiteLanguage) {
+            $language = $site->getDefaultLanguage();
+        }
+        $context = clone GeneralUtility::makeInstance(Context::class);
+        $context->setAspect('language', LanguageAspectFactory::createFromSiteLanguage($language));
+
+        $pageId = $this->findClosestPage($request, $site, $language, $context);
+        foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, '', $context)->get() as $page) {
+            $errorPageId = (int)($page[self::FIELD] ?? 0);
+            if ($errorPageId > 0 && $this->isUsable($errorPageId, $context)) {
+                return $errorPageId;
+            }
+            // Do not inherit from a site this one is nested in.
+            if ((int)$page['uid'] === $site->getRootPageId()) {
+                break;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Returns the page of the request, or the one with the longest slug the URL starts with.
+     */
+    private function findClosestPage(ServerRequestInterface $request, Site $site, SiteLanguage $language, Context $context): int
+    {
+        $routing = $request->getAttribute('routing');
+        // The page exists, but cannot be shown, or a plugin on it did not find its record.
+        if ($routing instanceof PageArguments && $routing->getPageId() > 0) {
+            return $routing->getPageId();
+        }
+
+        $path = $routing instanceof SiteRouteResult ? $routing->getTail() : $request->getUri()->getPath();
+        $candidates = GeneralUtility::makeInstance(PageSlugCandidateProvider::class, $context, $site, null)
+            ->getCandidatesForPath('/' . trim($path, '/'), $language);
+
+        $closest = null;
+        foreach ($candidates as $candidate) {
+            // Candidates of fallback languages follow those of the requested language.
+            if ($closest === null || strlen($candidate['slug']) > strlen($closest['slug'])) {
+                $closest = $candidate;
+            }
+        }
+        return $closest === null ? $site->getRootPageId() : (int)($closest['l10n_parent'] ?: $closest['uid']);
+    }
+
+    /**
+     * Whether visitors can see the error page in the language of the request.
+     */
+    private function isUsable(int $pageId, Context $context): bool
+    {
+        $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
+        $page = $pageRepository->getPage($pageId);
+        return $page !== [] && $pageRepository->isPageSuitableForLanguage($page, $context->getAspect('language'));
+    }
+
+    private function createDefaultResponse(string $message): ResponseInterface
+    {
+        $content = GeneralUtility::makeInstance(ErrorPageController::class)
+            ->errorAction('Page Not Found', $message, 0, $this->statusCode);
+        return new HtmlResponse($content, $this->statusCode);
+    }
+}

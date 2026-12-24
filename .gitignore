@@ -1,0 +1,18 @@
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+
+# Composer
+/vendor/
+/public/
+/composer.lock
+
+# Plans, to-do lists, test log (private repository)
+/project
+
+# Playwright MCP output
+/.playwright-mcp/

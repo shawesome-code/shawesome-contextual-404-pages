@@ -1,0 +1,27 @@
+{
+	"name": "shawesome/contextual-404-pages",
+	"description": "Shows a different 404 page depending on the branch of the page tree the requested URL belongs to.",
+	"type": "typo3-cms-extension",
+	"license": "GPL-2.0-or-later",
+	"authors": [
+		{
+			"name": "shawesome",
+			"homepage": "https://shawesome.de/"
+		}
+	],
+	"require": {
+		"php": "^8.2",
+		"typo3/cms-core": "^13.4 || ^14.3",
+		"typo3/cms-frontend": "^13.4 || ^14.3"
+	},
+	"autoload": {
+		"psr-4": {
+			"Shawesome\\Contextual404Pages\\": "Classes/"
+		}
+	},
+	"extra": {
+		"typo3/cms": {
+			"extension-key": "shawesome_contextual_404_pages"
+		}
+	}
+}
