@@ -68,8 +68,8 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
 
         [$pageId, $mountPoint] = $this->findClosestPage($request, $site, $language, $context);
         foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId, $mountPoint, $context)->get() as $page) {
-            $errorPageId = (int)($page[self::FIELD] ?? 0);
-            if ($errorPageId > 0 && $this->isUsable($errorPageId, $context)) {
+            $errorPageId = $this->resolveErrorPage((int)($page[self::FIELD] ?? 0), $context);
+            if ($errorPageId > 0) {
                 return $errorPageId;
             }
             // Do not inherit from a site this one is nested in.
@@ -108,6 +108,30 @@ final class ContextualPageErrorHandler implements PageErrorHandlerInterface
         return $closest === null
             ? [$site->getRootPageId(), '']
             : [(int)($closest['l10n_parent'] ?: $closest['uid']), (string)($closest['MPvar'] ?? '')];
+    }
+
+    /**
+     * Returns the page to render, which is the target if the error page is a shortcut, or 0 if there is none.
+     *
+     * TYPO3 13 does not follow the redirect of a shortcut, but answers with the status 500.
+     */
+    private function resolveErrorPage(int $pageId, Context $context): int
+    {
+        if ($pageId <= 0 || !$this->isUsable($pageId, $context)) {
+            return 0;
+        }
+        $pageRepository = GeneralUtility::makeInstance(PageRepository::class, $context);
+        try {
+            $page = $pageRepository->resolveShortcutPage($pageRepository->getPage($pageId));
+        } catch (\Exception) {
+            // The target is missing or not accessible, or shortcuts are looping. The types differ by version.
+            return 0;
+        }
+        if ((int)$page['uid'] === $pageId) {
+            // Still a shortcut: TYPO3 13 does not resolve random subpages here.
+            return (int)$page['doktype'] === PageRepository::DOKTYPE_SHORTCUT ? 0 : $pageId;
+        }
+        return $this->isUsable((int)$page['uid'], $context) ? (int)$page['uid'] : 0;
     }
 
     /**
